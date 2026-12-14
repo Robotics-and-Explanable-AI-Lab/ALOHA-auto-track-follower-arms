@@ -4,7 +4,8 @@ Two follower arms at the lab's 0.9652 m separation, with a movable truck block. 
 
 ```bash
 sim/setup.sh                                          # once, needs internet
-sim/.venv/bin/python sim/aloha_sim.py --arm left      # viewer; use right for the other arm
+sim/.venv/bin/python sim/aloha_sim.py --arm left      # object-movable viewer; use right for the other arm
+sim/.venv/bin/python sim/aloha_sim.py --arm right --native-viewer # native viewer without object movability; use right for other arm
 sim/.venv/bin/python sim/aloha_sim.py --headless      # no display
 sim/.venv/bin/python -m pytest sim/test_sim.py -q
 ```
