@@ -2,6 +2,7 @@
 import argparse
 import math
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import mujoco
@@ -29,6 +30,9 @@ def build():
                    pos=[BASE_SEPARATION/2, 0, -.0509], rgba=[.6, .5, .4, 1])
     truck = world.add_body(name='truck', mocap=True, pos=[.45, 0, .03])
     truck.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[.06, .03, .03], rgba=[.8, .1, .1, 1],
+                   contype=0, conaffinity=0)
+    truck.add_geom(name='truck_marker', type=mujoco.mjtGeom.mjGEOM_SPHERE,
+                   pos=[0, 0, .049], size=[.023], rgba=[1, .9, .05, 1],
                    contype=0, conaffinity=0)
     model = spec.compile()
     return model, mujoco.MjData(model)
@@ -115,44 +119,155 @@ def move(model, data, arm, goal, speed=.5, settle=3., callback=None):
     return arm.measured(data)-goal
 
 
+def follow_truck(model, data, arm, viewer):
+    """Track the viewer-controlled truck while rate-limiting joint commands."""
+    truck_pos = data.mocap_pos[model.body('truck').mocapid[0]]
+    last_xy = np.full(2, np.inf)
+    goal = arm.measured(data)
+    max_step = .5 * model.opt.timestep
+
+    while viewer.is_running():
+        frame_started = time.monotonic()
+        viewer.sync()
+        if np.linalg.norm(truck_pos[:2] - last_xy) >= .002:
+            last_xy = truck_pos[:2].copy()
+            target = (*to_arm(arm.side, *last_xy), TARGET_Z)
+            solution = arm.solve(target, goal)
+            if solution is not None:
+                goal = solution
+
+        for _ in range(8):
+            command = data.ctrl[arm.act]
+            data.ctrl[arm.act] = command + np.clip(goal - command, -max_step, max_step)
+            mujoco.mj_step(model, data)
+        time.sleep(max(0., 8 * model.opt.timestep - (time.monotonic() - frame_started)))
+
+
+def cursor_on_plane(scene, x, y, aspect, height):
+    """Intersect the normalized cursor ray with a horizontal plane."""
+    camera = mujoco.mjv_averageCamera(scene.camera[0], scene.camera[1])
+    forward, up = camera.forward, camera.up
+    right = np.cross(forward, up)
+    span = camera.frustum_top - camera.frustum_bottom
+    offset = (camera.frustum_center + (x - .5) * aspect * span) * right
+    offset += (camera.frustum_bottom + y * span) * up
+    origin = camera.pos
+    if camera.orthographic:
+        origin = origin + offset
+        ray = forward
+    else:
+        ray = camera.frustum_near * forward + offset
+    return origin[:2] + ((height - origin[2]) / ray[2]) * ray[:2]
+
+
+@contextmanager
+def drag_viewer(model, data):
+    import glfw
+
+    if not glfw.init():
+        raise SystemExit('Could not open a display for the MuJoCo viewer.')
+    try:
+        window = glfw.create_window(1100, 750, 'ALOHA | Drag the truck · Arrows orbit', None, None)
+        if not window:
+            raise SystemExit('Could not create the MuJoCo viewer window.')
+        glfw.make_context_current(window)
+        scene = mujoco.MjvScene(model, maxgeom=2000)
+        context = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_150)
+        camera, options = mujoco.MjvCamera(), mujoco.MjvOption()
+        camera.lookat[:] = [BASE_SEPARATION / 2, 0, .20]
+        camera.distance, camera.azimuth, camera.elevation = 1.8, 90, -55
+        truck = model.body('truck')
+        truck_pos = data.mocap_pos[truck.mocapid[0]]
+        grab_height = None
+        grab_offset = None
+        category = mujoco.mjtCatBit.mjCAT_ALL
+
+        def cursor(x, y):
+            width, height = glfw.get_window_size(window)
+            fw, fh = glfw.get_framebuffer_size(window)
+            return x / max(width, 1), 1 - y / max(height, 1), fw / max(fh, 1)
+
+        def on_button(window, button, action, mods):
+            nonlocal grab_height, grab_offset
+            if button != glfw.MOUSE_BUTTON_LEFT:
+                return
+            grab_height = None
+            if action == glfw.PRESS:
+                x, y, aspect = cursor(*glfw.get_cursor_pos(window))
+                point = np.empty(3)
+                ids = [np.empty(1, dtype=np.int32) for _ in range(3)]
+                body = mujoco.mjv_select(model, data, options, aspect, x, y, scene, point, *ids)
+                if body == truck.id:
+                    grab_height = point[2]
+                    grab_offset = truck_pos[:2] - point[:2]
+
+        def on_motion(window, x, y):
+            if grab_height is not None:
+                truck_pos[:2] = cursor_on_plane(scene, *cursor(x, y), grab_height) + grab_offset
+
+        def on_key(window, key, scancode, action, mods):
+            if action not in (glfw.PRESS, glfw.REPEAT):
+                return
+            if key == glfw.KEY_ESCAPE:
+                glfw.set_window_should_close(window, True)
+            if grab_height is None:
+                camera.azimuth += 5 * ((key == glfw.KEY_RIGHT) - (key == glfw.KEY_LEFT))
+                tilt = 5 * ((key == glfw.KEY_UP) - (key == glfw.KEY_DOWN))
+                camera.elevation = np.clip(camera.elevation + tilt, -89, -25)
+
+        glfw.set_mouse_button_callback(window, on_button)
+        glfw.set_cursor_pos_callback(window, on_motion)
+        glfw.set_key_callback(window, on_key)
+
+        class Viewer:
+            def is_running(self):
+                return not glfw.window_should_close(window)
+
+            def sync(self):
+                mujoco.mjv_updateScene(model, data, options, None, camera, category, scene)
+                viewport = mujoco.MjrRect(0, 0, *glfw.get_framebuffer_size(window))
+                if viewport.width and viewport.height:
+                    mujoco.mjr_render(viewport, scene, context)
+                    glfw.swap_buffers(window)
+                glfw.poll_events()
+
+        try:
+            yield Viewer()
+        finally:
+            context.free()
+    finally:
+        glfw.terminate()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arm', choices=('left', 'right'), default='left')
     parser.add_argument('--headless', action='store_true')
+    parser.add_argument('--native-viewer', action='store_true', help='open the standard MuJoCo UI')
     args = parser.parse_args()
     model, data = build()
     arm = start(model, data)[args.arm]
 
-    def run(callback=None, running=lambda: True):
+    if args.headless:
+        truck_pos = data.mocap_pos[model.body('truck').mocapid[0]]
         for x, y in ((.45, 0.), (.45, .10), (.50, -.10), (.45, 0.)):
-            if not running():
-                return
-            data.mocap_pos[model.body('truck').mocapid[0]] = [x, y, .03]
+            truck_pos[:2] = x, y
             q = arm.solve((*to_arm(args.arm, x, y), TARGET_Z), arm.measured(data))
             if q is None:
                 print(f'truck ({x:.2f}, {y:.2f}): no IK solution')
                 continue
-            error = move(model, data, arm, q, callback=callback)
+            error = move(model, data, arm, q)
             print(f'truck ({x:.2f}, {y:.2f}): tip', np.round(arm.tip_in_base(data), 3),
                   'shoulder error %.3f rad' % error[1])
+        return
 
-    if args.headless:
-        return run()
-    import mujoco.viewer
-    with mujoco.viewer.launch_passive(model, data) as viewer:
-        clock = [time.monotonic()-data.time, 0]
-
-        def sync():
-            if not viewer.is_running():
-                raise SystemExit
-            clock[1] += 1
-            if clock[1] % 8 == 0:
-                viewer.sync()
-                time.sleep(max(0., clock[0]+data.time-time.monotonic()))
-        run(sync, viewer.is_running)
-        while viewer.is_running():   # stay open; use the Control panel sliders
-            mujoco.mj_step(model, data)
-            sync()
+    if args.native_viewer:
+        from mujoco import viewer
+        window_context = viewer.launch_passive(model, data)
+    else:
+        window_context = drag_viewer(model, data)
+    with window_context as window:
+        follow_truck(model, data, arm, window)
 
 
 if __name__ == '__main__':
