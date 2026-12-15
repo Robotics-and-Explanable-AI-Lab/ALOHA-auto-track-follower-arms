@@ -2,6 +2,10 @@
 import argparse
 import math
 import time
+import logging
+import sys
+logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s', stream=sys.stderr, force=True)
+logger = logging.getLogger(__name__)
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -10,12 +14,20 @@ import numpy as np
 
 MODEL = Path(__file__).parent/'third_party/mujoco_menagerie/aloha/aloha.xml'
 JOINTS = ('waist', 'shoulder', 'elbow', 'forearm_roll', 'wrist_angle', 'wrist_rotate')
-BASE_SEPARATION = 0.9652   # target_once.py map_target()
-TARGET_Z = 0.300           # absolute, in the arm base frame
-REST = (0., -1.85, 1.60, 0., -1.85, 0.)   # folded rest, just inside the joint limits
-READY = (0., -0.96, 1.16, 0., -0.3, 0.)   # Menagerie neutral pose
+BASE_SEPARATION = 0.9652 # target_once.py map_target()
+TARGET_Z = 0.250 # absolute, in the arm base frame
+REST = (0.0, -1.85, 1.60, 0., -1.85, 0.0) # folded rest, just inside the joint limits
+READY = (0.0, -0.96, 1.16, 0., -0.3, 0.0) # Menagerie neutral pose
 # Planner convention: rotation.y = 90 deg, then yaw by A-D.
-GRASP = np.array([math.sqrt(.5), 0., math.sqrt(.5), 0.])   # w x y z
+GRASP = np.array([math.sqrt(.5), 0., math.sqrt(.5), 0.]) # w x y z
+MAX_JUMP = 0.3
+MAX_TRACK_ERR = 0.15
+MAX_VEL = 0.5
+MAX_ACC = 2
+JOINT_MARGIN = 0.05
+REACH_MIN = 0.15 
+REACH_MAX = 0.50
+HALF_X = 0.450
 
 
 def build():
@@ -26,14 +38,11 @@ def build():
         spec.body(f'{side}/base_link').pos = [x, 0., .02]
     world = spec.worldbody
     world.add_light(pos=[.5, 0, 2.5], dir=[0, 0, -1])
-    world.add_geom(name='table', type=mujoco.mjtGeom.mjGEOM_BOX, size=[.75, .5, .05],
-                   pos=[BASE_SEPARATION/2, 0, -.0509], rgba=[.6, .5, .4, 1])
+    # might need to update the table length to match real table length
+    world.add_geom(name='table', type=mujoco.mjtGeom.mjGEOM_BOX, size=[.75, .5, .05], pos=[BASE_SEPARATION/2, 0, -.0509], rgba=[.6, .5, .4, 1])
     truck = world.add_body(name='truck', mocap=True, pos=[.45, 0, .03])
-    truck.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[.06, .03, .03], rgba=[.8, .1, .1, 1],
-                   contype=0, conaffinity=0)
-    truck.add_geom(name='truck_marker', type=mujoco.mjtGeom.mjGEOM_SPHERE,
-                   pos=[0, 0, .049], size=[.023], rgba=[1, .9, .05, 1],
-                   contype=0, conaffinity=0)
+    truck.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[.06, .03, .03], rgba=[.8, .1, .1, 1], contype=0, conaffinity=0)
+    truck.add_geom(name='truck_marker', type=mujoco.mjtGeom.mjGEOM_SPHERE, pos=[0, 0, .049], size=[.023], rgba=[1, .9, .05, 1], contype=0, conaffinity=0)
     model = spec.compile()
     return model, mujoco.MjData(model)
 
@@ -44,10 +53,11 @@ class Arm:
         ids = [model.joint(f'{side}/{n}').id for n in JOINTS]
         self.qpos = np.array([model.jnt_qposadr[i] for i in ids])
         self.dof = np.array([model.jnt_dofadr[i] for i in ids])
-        self.range = model.jnt_range[ids]
+        self.range = model.jnt_range[ids] + np.array([JOINT_MARGIN, -JOINT_MARGIN])
         self.act = np.array([model.actuator(f'{side}/{n}').id for n in JOINTS])
         self.base = model.body(f'{side}/base_link').id
         self.tip = model.body(f'{side}/gripper_link').id
+        self.ik_data = mujoco.MjData(model)
 
     def set(self, data, q):
         data.qpos[self.qpos] = q
@@ -56,22 +66,26 @@ class Arm:
     def measured(self, data):
         return data.qpos[self.qpos].copy()
 
+    def reachable(target_xy):
+        r = np.hypot(*target_xy)
+        return REACH_MIN <= r <= REACH_MAX and target_xy[0] <= HALF_X
+
     def tip_in_base(self, data):
         rotation = data.xmat[self.base].reshape(3, 3)
         return rotation.T @ (data.xpos[self.tip]-data.xpos[self.base])
 
     def solve(self, position, seed, quat=GRASP):
         """Damped least-squares IK in the base frame. Kinematic only: no collision planning."""
-        data = mujoco.MjData(self.model)
+        data = self.ik_data
         data.qpos[self.qpos] = seed
         goal, jp, jr = np.empty(4), np.empty((3, self.model.nv)), np.empty((3, self.model.nv))
-        for _ in range(400):
+        inverse, delta, re = np.empty(4), np.empty(4), np.empty(3)
+        for _ in range(100):
             mujoco.mj_kinematics(self.model, data)
             mujoco.mj_comPos(self.model, data)
             rotation = data.xmat[self.base].reshape(3, 3)
             mujoco.mju_mulQuat(goal, data.xquat[self.base], quat)
             pe = data.xpos[self.base]+rotation @ np.asarray(position)-data.xpos[self.tip]
-            inverse, delta, re = np.empty(4), np.empty(4), np.empty(3)
             mujoco.mju_negQuat(inverse, data.xquat[self.tip])
             mujoco.mju_mulQuat(delta, goal, inverse)
             mujoco.mju_quat2Vel(re, delta, 1.)
@@ -111,8 +125,8 @@ def move(model, data, arm, goal, speed=.5, settle=3., callback=None):
     goal = np.asarray(goal)
     duration = max(np.max(np.abs(goal-begin))/speed, model.opt.timestep)
     started = data.time
-    while data.time-started < duration+settle:
-        data.ctrl[arm.act] = begin+(goal-begin)*min(1., (data.time-started)/duration)
+    while data.time-started < (duration + settle):
+        data.ctrl[arm.act] = (begin + (goal-begin)*min(1., (data.time-started)/duration))
         mujoco.mj_step(model, data)
         if callback:
             callback()
@@ -124,7 +138,9 @@ def follow_truck(model, data, arm, viewer):
     truck_pos = data.mocap_pos[model.body('truck').mocapid[0]]
     last_xy = np.full(2, np.inf)
     goal = arm.measured(data)
-    max_step = .5 * model.opt.timestep
+    vel = np.zeros(len(arm.act))
+    tracking = False
+    dt = model.opt.timestep
 
     while viewer.is_running():
         frame_started = time.monotonic()
@@ -132,13 +148,31 @@ def follow_truck(model, data, arm, viewer):
         if np.linalg.norm(truck_pos[:2] - last_xy) >= .002:
             last_xy = truck_pos[:2].copy()
             target = (*to_arm(arm.side, *last_xy), TARGET_Z)
-            solution = arm.solve(target, goal)
-            if solution is not None:
-                goal = solution
+            print(f"r = {np.hypot(*target[:2]):.3f}, x = {target[0]:.3f}")   # temporary
+            if not Arm.reachable(target[:2]):
+                tracking = False   # re-entry may land far from the held goal
+            else:
+                solution = arm.solve(target, goal)
+                if solution is not None and (not tracking or np.abs(solution - goal).max() < MAX_JUMP):
+                    goal = solution
+                    tracking = True
+
+        if np.abs(arm.measured(data) - data.ctrl[arm.act]).max() > MAX_TRACK_ERR:
+            goal = arm.measured(data)
+            vel[:] = 0
 
         for _ in range(8):
             command = data.ctrl[arm.act]
-            data.ctrl[arm.act] = command + np.clip(goal - command, -max_step, max_step)
+            delta = goal - command
+            largest = np.abs(delta).max()
+            if largest < 1e-4:
+                vel[:] = 0
+                data.ctrl[arm.act] = goal
+            else:
+                speed = min(MAX_VEL, np.sqrt(2 * MAX_ACC * largest))
+                wanted = delta / largest * speed
+                vel += np.clip(wanted - vel, -MAX_ACC * dt, MAX_ACC * dt)
+                data.ctrl[arm.act] = command + vel * dt
             mujoco.mj_step(model, data)
         time.sleep(max(0., 8 * model.opt.timestep - (time.monotonic() - frame_started)))
 
