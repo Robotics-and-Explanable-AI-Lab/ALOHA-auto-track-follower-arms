@@ -18,10 +18,9 @@ BASE_SEPARATION = 0.9652 # target_once.py map_target()
 TARGET_Z = 0.250 # absolute, in the arm base frame
 REST = (0.0, -1.85, 1.60, 0., -1.85, 0.0) # folded rest, just inside the joint limits
 READY = (0.0, -0.96, 1.16, 0., -0.3, 0.0) # Menagerie neutral pose
-# Planner convention: rotation.y = 90 deg, then yaw by A-D.
 GRASP = np.array([math.sqrt(.5), 0., math.sqrt(.5), 0.]) # w x y z
-MAX_VEL = 0.5
-MAX_ACC = 2
+MAX_VEL = 3
+MAX_ACC = 6
 JOINT_MARGIN = 0.05
 REACH_MIN = 0.15 
 REACH_MAX = 0.50
@@ -47,9 +46,45 @@ def build(tracking_side=None):
     world.add_light(pos=[.5, 0, 2.5], dir=[0, 0, -1])
     # might need to update the table length to match real table length
     world.add_geom(name='table', type=mujoco.mjtGeom.mjGEOM_BOX, size=[.75, .5, .05], pos=[BASE_SEPARATION/2, 0, -.0509], rgba=[.6, .5, .4, 1])
-    truck = world.add_body(name='truck', mocap=True, pos=[.45, 0, .03])
-    truck.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[.06, .03, .03], rgba=[.8, .1, .1, 1], contype=0, conaffinity=0)
-    truck.add_geom(name='truck_marker', type=mujoco.mjtGeom.mjGEOM_SPHERE, pos=[0, 0, .049], size=[.023], rgba=[1, .9, .05, 1], contype=0, conaffinity=0)
+    # Position target used by the tracking controller
+    truck = world.add_body(name='truck', mocap=True, pos=[.45, 0, .0216])
+    # Physical vial
+    vial = world.add_body(name='vial', pos=[.45, 0, .0216])
+    vial.add_freejoint(name='vial_joint')
+    # Vial body
+    vial.add_geom(
+        name='vial_body',
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        size=[.015, .0175],
+        pos=[0, 0, -.005],
+        rgba=[.1, .4, .8, 1],
+        mass=.035,
+        friction=[.8, .005, .0001],
+        contype=1,
+        conaffinity=1
+    )
+    # Vial cap
+    vial.add_geom(
+        name='vial_cap',
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        size=[.016, .005],
+        pos=[0, 0, .0175],
+        rgba=[.15, .15, .15, 1],
+        mass=.005,
+        contype=1,
+        conaffinity=1
+    )
+    # Tracking marker
+    vial.add_geom(
+        name='truck_marker',
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        size=[.008, .0005],
+        pos=[0, 0, .023],
+        rgba=[1, .9, .05, 1],
+        mass=0,
+        contype=0,
+        conaffinity=0
+    )
     if tracking_side is not None:
         # Compile gravity compensation into the active arm so its position
         # servos can hold the planned hover height under the gripper's weight.
@@ -60,6 +95,22 @@ def build(tracking_side=None):
                 body.gravcomp = 1.
     model = spec.compile()
     return model, mujoco.MjData(model)
+
+
+def place_vial(model, data, xy):
+    target = model.body('truck').mocapid[0]
+    joint = model.joint('vial_joint')
+
+    qpos_address = model.jnt_qposadr[joint.id]
+    dof_address = model.jnt_dofadr[joint.id]
+
+    data.mocap_pos[target, :2] = xy
+
+    data.qpos[qpos_address:qpos_address + 7] = [xy[0], xy[1], .0216, 1., 0.0, 0.0, 0.0]
+
+    data.qvel[dof_address:dof_address + 6] = 0.
+
+    mujoco.mj_forward(model, data)
 
 
 class Arm:
@@ -459,8 +510,9 @@ def drag_viewer(model, data):
         camera, options = mujoco.MjvCamera(), mujoco.MjvOption()
         camera.lookat[:] = [BASE_SEPARATION / 2, 0, .20]
         camera.distance, camera.azimuth, camera.elevation = 1.8, 90, -55
-        truck = model.body('truck')
-        truck_pos = data.mocap_pos[truck.mocapid[0]]
+        # truck = model.body('truck')
+        # truck_pos = data.mocap_pos[truck.mocapid[0]]
+        vial = model.body('vial')
         grab_height = None
         grab_offset = None
         category = mujoco.mjtCatBit.mjCAT_ALL
@@ -480,17 +532,32 @@ def drag_viewer(model, data):
                 point = np.empty(3)
                 ids = [np.empty(1, dtype=np.int32) for _ in range(3)]
                 body = mujoco.mjv_select(model, data, options, aspect, x, y, scene, point, *ids)
-                if body == truck.id:
+                if body == vial.id:
                     grab_height = point[2]
-                    grab_offset = truck_pos[:2] - point[:2]
+                    grab_offset = data.xpos[vial.id, :2] - point[:2]
 
         def on_motion(window, x, y):
             if grab_height is not None:
-                truck_pos[:2] = cursor_on_plane(scene, *cursor(x, y), grab_height) + grab_offset
+                xy = cursor_on_plane(scene, *cursor(x, y), grab_height) + grab_offset
+                place_vial(model, data, xy)
 
         def on_key(window, key, scancode, action, mods):
             if action not in (glfw.PRESS, glfw.REPEAT):
                 return
+            
+            gripper_keys = {
+                glfw.KEY_1: ('left', True),
+                glfw.KEY_2: ('left', False),
+                glfw.KEY_3: ('right', True),
+                glfw.KEY_4: ('right', False),
+            }
+
+            if key in gripper_keys and action == glfw.PRESS:
+                side, open_gripper = gripper_keys[key]
+                actuator = model.actuator(f'{side}/gripper')
+                closed_pos, open_pos = actuator.ctrlrange
+                data.ctrl[actuator.id] = open_pos if open_gripper else closed_pos
+
             if key == glfw.KEY_ESCAPE:
                 glfw.set_window_should_close(window, True)
             if grab_height is None:
@@ -535,15 +602,14 @@ def main():
     initial_side = 'left' if coordinated else args.arm
     arm = arms[initial_side]
 
-    truck_pos = data.mocap_pos[model.body('truck').mocapid[0]]
-    truck_pos[:2] = to_arm(initial_side, MAX_FORWARD_X, 0.)
+    place_vial(model, data, to_arm(initial_side, MAX_FORWARD_X, 0.))
 
     if coordinated:
         tracker = CoordinatedTracker(model, data, arms)
         if args.headless:
             for xy in ((.45, .10), (BASE_SEPARATION / 2, 0.),
                        (BASE_SEPARATION - .45, -.10), (.40, .10)):
-                truck_pos[:2] = xy
+                place_vial(model, data, xy)
                 deadline = data.time + 18.
                 while data.time < deadline:
                     tracker.update(xy)
@@ -560,7 +626,7 @@ def main():
         tracker = HoverTracker(model, data, arm)
         for local_xy in ((.45, 0.), (.40, .20), (.4505, 0.), (.45, 0.)):
             x, y = to_arm(args.arm, *local_xy)
-            truck_pos[:2] = x, y
+            place_vial(model, data, (x, y))
             tracker.update(np.asarray(local_xy))
             min_height = arm.tip_in_base(data)[2]
             if tracker.path is not None:
