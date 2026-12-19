@@ -21,8 +21,8 @@ TARGET_Z = 0.250 # absolute, in the arm base frame
 REST = (0.0, -1.85, 1.60, 0.0, -1.85, 0.0) # folded rest, just inside the joint limits
 READY = (0.0, -0.96, 1.16, 0.0, -0.3, 0.0) # Menagerie neutral pose
 GRASP = np.array([math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0]) # w x y z
-MAX_VEL = 3
-MAX_ACC = 6
+MAX_VEL = 5
+MAX_ACC = 10
 JOINT_MARGIN = 0.05
 REACH_MIN = 0.15
 REACH_MAX = 0.50
@@ -481,7 +481,7 @@ def follow_truck(model, data, arm, viewer, ready_hold=0.0):
                     lambda xy: np.asarray(to_arm(arm.side, *xy)))
 
 
-def follow_grasp(model, data, tracker, viewer):
+def follow_grasp(model, data, tracker, viewer, demo_speed=1):
     """Wait for a new placement, approach with the selected arm, then grasp."""
     from grasp_demo import GraspResult, run_grasp_cycle, vial_on_table
     from hand_target import StableHandTarget
@@ -490,6 +490,7 @@ def follow_grasp(model, data, tracker, viewer):
     truck_pos = data.mocap_pos[model.body('truck').mocapid[0]]
     target = None
     frame_count = 0
+    steps_per_frame = 8 * demo_speed
     dwell = StableHandTarget()
 
     def render_step():
@@ -497,7 +498,7 @@ def follow_grasp(model, data, tracker, viewer):
         if not viewer.is_running():
             raise SystemExit
         frame_count += 1
-        if frame_count % 8 == 0:
+        if frame_count % steps_per_frame == 0:
             viewer.sync()
             time.sleep(8 * model.opt.timestep)
 
@@ -517,7 +518,7 @@ def follow_grasp(model, data, tracker, viewer):
 
         if target is None:
             # No automatic re-pick after a successful placement.
-            for _ in range(8):
+            for _ in range(steps_per_frame):
                 mujoco.mj_step(model, data)
             time.sleep(8 * model.opt.timestep)
             continue
@@ -529,7 +530,7 @@ def follow_grasp(model, data, tracker, viewer):
             tracker.update(np.asarray(to_arm(tracker.arm.side, *target)))
             active = tracker
 
-        for _ in range(8):
+        for _ in range(steps_per_frame):
             tracker.step()
         time.sleep(8 * model.opt.timestep)
 
@@ -804,6 +805,7 @@ def main():
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--native-viewer', action='store_true', help='open the standard MuJoCo UI')
     parser.add_argument('--grasp', action='store_true', help='Enable automatic grasp-and-place cycles')
+    parser.add_argument('--demo-speed', type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
     if args.grasp and (args.headless or args.native_viewer):
         parser.error('--grasp requires the interactive drag viewer; use grasp_demo.py for headless testing.')
@@ -861,7 +863,7 @@ def main():
         if args.grasp:
             if not coordinated:
                 tracker = HoverTracker(model, data, arm)
-            follow_grasp(model, data, tracker, window)
+            follow_grasp(model, data, tracker, window, args.demo_speed)
 
         elif coordinated:
             follow_position(model, data, tracker, window, READY_HOLD, np.asarray)

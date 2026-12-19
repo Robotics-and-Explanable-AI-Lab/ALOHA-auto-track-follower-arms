@@ -115,7 +115,7 @@ class VirtualHand:
 class StableHandTarget:
     """Confirm a target after consecutive observations remain stationary."""
 
-    def __init__(self, duration=1.5, radius=0.015, max_gap=0.35):
+    def __init__(self, duration=0.5, radius=0.015, max_gap=0.35):
         self.duration = duration
         self.radius = radius
         self.max_gap = max_gap
