@@ -9,6 +9,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from hand_target import HAND_GEOM_GROUP, VirtualHand, add_virtual_hand
+
 logger = logging.getLogger(__name__)
 
 MODEL = Path(__file__).parent/'third_party/mujoco_menagerie/aloha/aloha.xml'
@@ -16,13 +18,13 @@ ARM_SIDES = ('left', 'right')
 JOINTS = ('waist', 'shoulder', 'elbow', 'forearm_roll', 'wrist_angle', 'wrist_rotate')
 BASE_SEPARATION = 0.9652 # target_once.py map_target()
 TARGET_Z = 0.250 # absolute, in the arm base frame
-REST = (0.0, -1.85, 1.60, 0., -1.85, 0.0) # folded rest, just inside the joint limits
-READY = (0.0, -0.96, 1.16, 0., -0.3, 0.0) # Menagerie neutral pose
-GRASP = np.array([math.sqrt(.5), 0., math.sqrt(.5), 0.]) # w x y z
+REST = (0.0, -1.85, 1.60, 0.0, -1.85, 0.0) # folded rest, just inside the joint limits
+READY = (0.0, -0.96, 1.16, 0.0, -0.3, 0.0) # Menagerie neutral pose
+GRASP = np.array([math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0]) # w x y z
 MAX_VEL = 3
 MAX_ACC = 6
 JOINT_MARGIN = 0.05
-REACH_MIN = 0.15 
+REACH_MIN = 0.15
 REACH_MAX = 0.50
 MAX_FORWARD_X = 0.450
 TRACK_DEADBAND = 0.002
@@ -33,33 +35,33 @@ COORD_REACH_DWELL = 0.12
 PARK_POSITION_TOL = 0.02
 PARK_VELOCITY_TOL = 0.08
 PARK_SETTLE_NOTICE = 0.75
-DOWN = np.array([0., 0., -1.])
+DOWN = np.array([0.0, 0.0, -1.0])
 
 
 def build(tracking_side=None):
     if not MODEL.exists():
         raise SystemExit('Model not found. Run sim/setup.sh first.')
     spec = mujoco.MjSpec.from_file(str(MODEL))
-    for side, x in (('left', 0.), ('right', BASE_SEPARATION)):
-        spec.body(f'{side}/base_link').pos = [x, 0., .02]
+    for side, x in (('left', 0.0), ('right', BASE_SEPARATION)):
+        spec.body(f'{side}/base_link').pos = [x, 0.0, 0.02]
     world = spec.worldbody
-    world.add_light(pos=[.5, 0, 2.5], dir=[0, 0, -1])
+    world.add_light(pos=[0.5, 0, 2.5], dir=[0, 0, -1])
     # might need to update the table length to match real table length
-    world.add_geom(name='table', type=mujoco.mjtGeom.mjGEOM_BOX, size=[.75, .5, .05], pos=[BASE_SEPARATION/2, 0, -.0509], rgba=[.6, .5, .4, 1])
+    world.add_geom(name='table', type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.75, 0.5, 0.05], pos=[BASE_SEPARATION/2, 0, -0.0509], rgba=[0.6, 0.5, 0.4, 1])
     # Position target used by the tracking controller
-    truck = world.add_body(name='truck', mocap=True, pos=[.45, 0, .0216])
+    world.add_body(name='truck', mocap=True, pos=[0.45, 0, 0.0216])
     # Physical vial
-    vial = world.add_body(name='vial', pos=[.45, 0, .0216])
+    vial = world.add_body(name='vial', pos=[0.45, 0, 0.0216])
     vial.add_freejoint(name='vial_joint')
     # Vial body
     vial.add_geom(
         name='vial_body',
         type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-        size=[.015, .0175],
-        pos=[0, 0, -.005],
-        rgba=[.1, .4, .8, 1],
-        mass=.035,
-        friction=[.8, .005, .0001],
+        size=[0.015, 0.0175],
+        pos=[0, 0, -0.005],
+        rgba=[0.1, 0.4, 0.8, 1],
+        mass=0.035,
+        friction=[0.8, 0.005, 0.0001],
         contype=1,
         conaffinity=1
     )
@@ -67,10 +69,10 @@ def build(tracking_side=None):
     vial.add_geom(
         name='vial_cap',
         type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-        size=[.016, .005],
-        pos=[0, 0, .0175],
-        rgba=[.15, .15, .15, 1],
-        mass=.005,
+        size=[0.016, 0.005],
+        pos=[0, 0, 0.0175],
+        rgba=[0.15, 0.15, 0.15, 1],
+        mass=0.005,
         contype=1,
         conaffinity=1
     )
@@ -78,13 +80,15 @@ def build(tracking_side=None):
     vial.add_geom(
         name='truck_marker',
         type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-        size=[.008, .0005],
-        pos=[0, 0, .023],
-        rgba=[1, .9, .05, 1],
+        size=[0.008, 0.0005],
+        pos=[0, 0, 0.023],
+        rgba=[1, 0.9, 0.05, 1],
         mass=0,
         contype=0,
         conaffinity=0
     )
+    add_virtual_hand(world, BASE_SEPARATION / 2, -0.0009)
+
     if tracking_side is not None:
         # Compile gravity compensation into the active arm so its position
         # servos can hold the planned hover height under the gripper's weight.
@@ -92,7 +96,7 @@ def build(tracking_side=None):
         prefixes = tuple(f'{side}/' for side in sides)
         for body in spec.bodies:
             if body.name.startswith(prefixes):
-                body.gravcomp = 1.
+                body.gravcomp = 1.0
     model = spec.compile()
     return model, mujoco.MjData(model)
 
@@ -106,9 +110,9 @@ def place_vial(model, data, xy):
 
     data.mocap_pos[target, :2] = xy
 
-    data.qpos[qpos_address:qpos_address + 7] = [xy[0], xy[1], .0216, 1., 0.0, 0.0, 0.0]
+    data.qpos[qpos_address:qpos_address + 7] = [xy[0], xy[1], 0.0216, 1.0, 0.0, 0.0, 0.0]
 
-    data.qvel[dof_address:dof_address + 6] = 0.
+    data.qvel[dof_address:dof_address + 6] = 0.0
 
     mujoco.mj_forward(model, data)
 
@@ -168,7 +172,7 @@ class Arm:
                 mujoco.mju_mulQuat(goal, data.xquat[self.base], quat)
                 mujoco.mju_negQuat(inverse, data.xquat[self.tip])
                 mujoco.mju_mulQuat(delta, goal, inverse)
-                mujoco.mju_quat2Vel(re, delta, 1.)
+                mujoco.mju_quat2Vel(re, delta, 1.0)
                 angle = np.linalg.norm(re)
                 rotation_error = re
             if np.linalg.norm(pe) < 1e-4 and angle < 1e-3:
@@ -179,7 +183,7 @@ class Arm:
                 angular_jac = tilt_axes @ angular_jac
             jac = np.vstack((jp[:, self.dof], angular_jac))
             step = jac.T @ np.linalg.solve(jac @ jac.T + damping, np.r_[pe, rotation_error])
-            step *= min(1., .2/max(np.max(np.abs(step)), 1e-9))
+            step *= min(1.0, 0.2/max(np.max(np.abs(step)), 1e-9))
             data.qpos[self.qpos] = np.clip(data.qpos[self.qpos]+step, lower, upper)
         return None
 
@@ -204,14 +208,14 @@ def start(model, data, pose=READY):
     return arms
 
 
-def move(model, data, arm, goal, speed=.5, settle=3., callback=None):
+def move(model, data, arm, goal, speed=0.5, settle=3.0, callback=None):
     """Joint-space ramp at `speed` rad/s, then settle. Returns the final joint error."""
     begin = data.ctrl[arm.act].copy()
     goal = np.asarray(goal)
     duration = max(np.max(np.abs(goal-begin))/speed, model.opt.timestep)
     started = data.time
     while data.time-started < (duration + settle):
-        data.ctrl[arm.act] = (begin + (goal-begin)*min(1., (data.time-started)/duration))
+        data.ctrl[arm.act] = (begin + (goal-begin)*min(1.0, (data.time-started)/duration))
         mujoco.mj_step(model, data)
         if callback:
             callback()
@@ -265,8 +269,8 @@ def plan_hover(arm, command, target_xy, *, ready=False):
         if np.allclose(begin, end) and np.allclose(axis_from, axis_to):
             continue
         intervals = max(1, math.ceil(np.linalg.norm(end - begin) / WAYPOINT_SPACING),
-                        math.ceil(np.linalg.norm(axis_to - axis_from) / .08))
-        for t in np.linspace(0., 1., intervals + 1)[1:]:
+                        math.ceil(np.linalg.norm(axis_to - axis_from) / 0.08))
+        for t in np.linspace(0.0, 1.0, intervals + 1)[1:]:
             direction = (1 - t) * axis_from + t * axis_to
             direction /= np.linalg.norm(direction)
             q = arm.solve(begin + t * (end - begin), joints[-1],
@@ -289,22 +293,22 @@ class HoverTracker:
         self.last_target = None
         self.path = None
         self.status = None
-        self.speed = 0.
-        self.distance = 0.
+        self.speed = 0.0
+        self.distance = 0.0
 
     def hold(self):
         self.last_target = None
         self.path = None
-        self.speed = 0.
+        self.speed = 0.0
 
     def set_path(self, path):
         self.path = path
-        self.distance = 0.
+        self.distance = 0.0
         if path is None:
-            self.speed = 0.
+            self.speed = 0.0
         else:
             lengths = np.abs(np.diff(path, axis=0)).max(axis=1)
-            self.distances = np.r_[0., np.cumsum(lengths)]
+            self.distances = np.r_[0.0, np.cumsum(lengths)]
 
     def update(self, target):
         blocked = outside_workspace(target)
@@ -386,11 +390,11 @@ class CoordinatedTracker:
                 failed = self.failed_resume
                 # Retry after meaningful motion of either the truck or the folding arm.
                 if (failed is None or np.linalg.norm(target - failed[0]) >= TRACK_DEADBAND
-                        or outgoing.distance - failed[1] >= .05):
+                        or outgoing.distance - failed[1] >= 0.05):
                     command = self.data.ctrl[outgoing.arm.act]
                     path = plan_hover(outgoing.arm, command, target)
                     if path is not None:
-                        outgoing.speed = 0.
+                        outgoing.speed = 0.0
                         outgoing.set_path(path)
                         outgoing.last_target = target
                         self.active = self.extended
@@ -452,7 +456,7 @@ class CoordinatedTracker:
             tracker = self.trackers[moving]
             tracker.step()
             command = self.data.ctrl[tracker.arm.act]
-            if np.max(np.abs(command - self.traveled[-1])) >= .005:
+            if np.max(np.abs(command - self.traveled[-1])) >= 0.005:
                 self.traveled.append(command)
 
 
@@ -467,14 +471,154 @@ def follow_position(model, data, tracker, viewer, ready_hold, target_xy):
             tracker.update(target_xy(truck_pos[:2]))
         for _ in range(8):
             tracker.step()
-        time.sleep(max(0., 8 * dt - (time.monotonic() - frame_started)))
+        time.sleep(max(0.0, 8 * dt - (time.monotonic() - frame_started)))
 
 
-def follow_truck(model, data, arm, viewer, ready_hold=0.):
+def follow_truck(model, data, arm, viewer, ready_hold=0.0):
     """Track the truck with a height-constrained path."""
     tracker = HoverTracker(model, data, arm)
     follow_position(model, data, tracker, viewer, ready_hold,
                     lambda xy: np.asarray(to_arm(arm.side, *xy)))
+
+
+def follow_grasp(model, data, tracker, viewer):
+    """Wait for a new placement, approach with the selected arm, then grasp."""
+    from grasp_demo import GraspResult, run_grasp_cycle, vial_on_table
+    from hand_target import StableHandTarget
+
+    coordinated = isinstance(tracker, CoordinatedTracker)
+    truck_pos = data.mocap_pos[model.body('truck').mocapid[0]]
+    target = None
+    frame_count = 0
+    dwell = StableHandTarget()
+
+    def render_step():
+        nonlocal frame_count
+        if not viewer.is_running():
+            raise SystemExit
+        frame_count += 1
+        if frame_count % 8 == 0:
+            viewer.sync()
+            time.sleep(8 * model.opt.timestep)
+
+    viewer.set_status('Drag the vial to start a new pick')
+    while viewer.is_running():
+        viewer.sync()
+        if viewer.take_grasp_request():
+            target = truck_pos[:2].copy()
+            sides = ARM_SIDES if coordinated else (tracker.arm.side,)
+            if all(outside_workspace(to_arm(side, *target)) for side in sides):
+                viewer.set_status('Outside reach - move the vial again')
+                viewer.unlock_grasp()
+                target = None
+            else:
+                viewer.set_status('Object locked - approaching')
+                approach_started = data.time
+
+        if target is None:
+            # No automatic re-pick after a successful placement.
+            for _ in range(8):
+                mujoco.mj_step(model, data)
+            time.sleep(8 * model.opt.timestep)
+            continue
+
+        if coordinated:
+            tracker.update(target)
+            active = tracker.trackers[tracker.active] if tracker.active else None
+        else:
+            tracker.update(np.asarray(to_arm(tracker.arm.side, *target)))
+            active = tracker
+
+        for _ in range(8):
+            tracker.step()
+        time.sleep(8 * model.opt.timestep)
+
+        if data.time - approach_started > 25.0:
+            viewer.set_status('Approach timed out - object locked, restart the sim')
+            target = None
+            continue
+
+        if active is None or active.path is None:
+            continue
+
+        arm = active.arm
+        position_error = np.max(np.abs(arm.measured(data) - data.ctrl[arm.act]))
+        velocity = np.max(np.abs(data.qvel[arm.dof]))
+        if (active.distance < active.distances[-1]
+                or position_error >= 0.02 or velocity >= 0.08):
+            continue
+
+        dwell.reset()
+        last_poll = -np.inf
+        hand_shown = False
+        last_valid = None
+
+        def select_drop():
+            nonlocal last_poll, hand_shown, last_valid
+            if not hand_shown:
+                viewer.show_hand()
+                hand_shown = True
+            # Use the same timestamp/XY contract as a future perception source.
+            if data.time - last_poll < 0.03:
+                return None
+            last_poll = data.time
+            observation = viewer.hand_observation()
+            if observation is None:
+                last_valid = None
+                return dwell.update(None)
+            _, xy = observation
+            valid = outside_workspace(to_arm(arm.side, *xy)) is None
+            if valid != last_valid:
+                viewer.set_status('Hold hand still for 1.5 seconds' if valid
+                                  else 'Hand outside reach - drag it closer to the carrying arm')
+                last_valid = valid
+            return dwell.update(observation if valid else None)
+
+        result = run_grasp_cycle(
+            model, data, arm, select_drop, callback=render_step,
+            status=viewer.set_status, target_accepted=viewer.confirm_hand_target,
+        )
+        active.hold()
+        target = None
+        viewer.clear_hand()
+
+        if result is GraspResult.FAULT or not vial_on_table(model, data):
+            viewer.set_status('Cycle stopped - object remains locked; restart the sim')
+            continue
+
+        # The grasp moved the arm away from its original hover pose. Return to
+        # READY before accepting a new pickup, so the coordinator never uses
+        # the previous pickup's travel history to recover from the drop pose.
+        return_path = plan_hover(arm, data.ctrl[arm.act], None, ready=True)
+        if return_path is None:
+            viewer.set_status('Return to READY failed - object remains locked')
+            continue
+
+        viewer.set_status('Returning to READY')
+        active.set_path(return_path)
+        deadline = data.time + 25.0
+        while data.time < deadline:
+            active.step()
+            render_step()
+            if (active.distance >= active.distances[-1]
+                    and np.max(np.abs(arm.measured(data) - READY)) < PARK_POSITION_TOL
+                    and np.max(np.abs(data.qvel[arm.dof])) < PARK_VELOCITY_TOL):
+                break
+        else:
+            active.hold()
+            viewer.set_status('Return to READY timed out - object remains locked')
+            continue
+
+        active.hold()
+        if coordinated:
+            tracker.active = tracker.extended = None
+            tracker.traveled.clear()
+            tracker.reachable_since.clear()
+
+        viewer.unlock_grasp()
+        message = ('Placement complete - drag the vial again'
+                   if result is GraspResult.PLACED else 'Pickup failed - choose another location')
+        viewer.set_status(message)
 
 
 def cursor_on_plane(scene, x, y, aspect, height):
@@ -483,7 +627,7 @@ def cursor_on_plane(scene, x, y, aspect, height):
     forward, up = camera.forward, camera.up
     right = np.cross(forward, up)
     span = camera.frustum_top - camera.frustum_bottom
-    offset = (camera.frustum_center + (x - .5) * aspect * span) * right
+    offset = (camera.frustum_center + (x - 0.5) * aspect * span) * right
     offset += (camera.frustum_bottom + y * span) * up
     origin = camera.pos
     if camera.orthographic:
@@ -495,26 +639,29 @@ def cursor_on_plane(scene, x, y, aspect, height):
 
 
 @contextmanager
-def drag_viewer(model, data):
+def drag_viewer(model, data, grasp_mode=False):
     import glfw
 
     if not glfw.init():
         raise SystemExit('Could not open a display for the MuJoCo viewer.')
     try:
-        window = glfw.create_window(1100, 750, 'ALOHA | Drag the truck · Arrows orbit', None, None)
+        window = glfw.create_window(1100, 750, 'ALOHA | Drag the vial · Arrows orbit', None, None)
         if not window:
             raise SystemExit('Could not create the MuJoCo viewer window.')
         glfw.make_context_current(window)
         scene = mujoco.MjvScene(model, maxgeom=2000)
         context = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_150)
         camera, options = mujoco.MjvCamera(), mujoco.MjvOption()
-        camera.lookat[:] = [BASE_SEPARATION / 2, 0, .20]
+        camera.lookat[:] = [BASE_SEPARATION / 2, 0, 0.20]
         camera.distance, camera.azimuth, camera.elevation = 1.8, 90, -55
-        # truck = model.body('truck')
-        # truck_pos = data.mocap_pos[truck.mocapid[0]]
         vial = model.body('vial')
         grab_height = None
         grab_offset = None
+        locked = False
+        pending = False
+        moved = False
+        hand = VirtualHand(model, data)
+        options.geomgroup[HAND_GEOM_GROUP] = 0
         category = mujoco.mjtCatBit.mjCAT_ALL
 
         def cursor(x, y):
@@ -523,28 +670,51 @@ def drag_viewer(model, data):
             return x / max(width, 1), 1 - y / max(height, 1), fw / max(fh, 1)
 
         def on_button(window, button, action, mods):
-            nonlocal grab_height, grab_offset
+            nonlocal grab_height, grab_offset, locked, pending, moved
             if button != glfw.MOUSE_BUTTON_LEFT:
                 return
-            grab_height = None
+
+            if action == glfw.RELEASE:
+                hand.release()
+                if not locked and grasp_mode and moved:
+                    locked = True
+                    pending = True
+                moved = False
+                grab_height = None
+                return
+
             if action == glfw.PRESS:
+                grab_height = None
+                if locked and not hand.visible:
+                    return
                 x, y, aspect = cursor(*glfw.get_cursor_pos(window))
                 point = np.empty(3)
                 ids = [np.empty(1, dtype=np.int32) for _ in range(3)]
                 body = mujoco.mjv_select(model, data, options, aspect, x, y, scene, point, *ids)
-                if body == vial.id:
+                if locked and hand.visible and body == hand.body_id:
+                    hand.grab()
+                    grab_height = point[2]
+                    grab_offset = hand.position[:2] - point[:2]
+                elif not locked and body == vial.id:
                     grab_height = point[2]
                     grab_offset = data.xpos[vial.id, :2] - point[:2]
 
         def on_motion(window, x, y):
-            if grab_height is not None:
-                xy = cursor_on_plane(scene, *cursor(x, y), grab_height) + grab_offset
-                place_vial(model, data, xy)
+            nonlocal moved
+            if grab_height is None:
+                return
+            xy = cursor_on_plane(scene, *cursor(x, y), grab_height) + grab_offset
+            if hand.dragging:
+                hand.move(xy)
+            elif not locked:
+                if np.isfinite(xy).all():
+                    place_vial(model, data, xy)
+                    moved = True
 
         def on_key(window, key, scancode, action, mods):
             if action not in (glfw.PRESS, glfw.REPEAT):
                 return
-            
+
             gripper_keys = {
                 glfw.KEY_1: ('left', True),
                 glfw.KEY_2: ('left', False),
@@ -552,7 +722,7 @@ def drag_viewer(model, data):
                 glfw.KEY_4: ('right', False),
             }
 
-            if key in gripper_keys and action == glfw.PRESS:
+            if key in gripper_keys and action == glfw.PRESS and not locked:
                 side, open_gripper = gripper_keys[key]
                 actuator = model.actuator(f'{side}/gripper')
                 closed_pos, open_pos = actuator.ctrlrange
@@ -570,11 +740,49 @@ def drag_viewer(model, data):
         glfw.set_key_callback(window, on_key)
 
         class Viewer:
+            def take_grasp_request(self):
+                nonlocal pending
+                requested = pending
+                pending = False
+                return requested
+
+            def unlock_grasp(self):
+                nonlocal locked
+                locked = False
+
+            def set_status(self, message):
+                glfw.set_window_title(window, f'ALOHA | {message}')
+
+            def show_hand(self):
+                hand.show()
+                self.set_status('Drag the hand into the carrying arm’s reach, then release')
+
+            def hand_observation(self):
+                return hand.observation()
+
+            def confirm_hand_target(self, xy):
+                hand.confirm(xy)
+
+            def clear_hand(self):
+                hand.clear()
+
             def is_running(self):
                 return not glfw.window_should_close(window)
 
             def sync(self):
+                options.geomgroup[HAND_GEOM_GROUP] = int(hand.visible)
                 mujoco.mjv_updateScene(model, data, options, None, camera, category, scene)
+                if hand.marker is not None and scene.ngeom < scene.maxgeom:
+                    # Keep the selected palm center visible after hiding the hand.
+                    color = [0.95, 0.05, 0.05, 1.0]
+                    table = model.geom('table')
+                    top = data.geom_xpos[table.id, 2] + table.size[2]
+                    mujoco.mjv_initGeom(
+                        scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE,
+                        np.full(3, 0.012), np.array([*hand.marker, top + 0.012]),
+                        np.eye(3).ravel(), np.array(color, dtype=np.float32)
+                    )
+                    scene.ngeom += 1
                 viewport = mujoco.MjrRect(0, 0, *glfw.get_framebuffer_size(window))
                 if viewport.width and viewport.height:
                     mujoco.mjr_render(viewport, scene, context)
@@ -595,22 +803,27 @@ def main():
     parser.add_argument('--arm', choices=(*ARM_SIDES, 'coord'), default='left')
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--native-viewer', action='store_true', help='open the standard MuJoCo UI')
+    parser.add_argument('--grasp', action='store_true', help='Enable automatic grasp-and-place cycles')
     args = parser.parse_args()
+    if args.grasp and (args.headless or args.native_viewer):
+        parser.error('--grasp requires the interactive drag viewer; use grasp_demo.py for headless testing.')
     model, data = build(tracking_side=args.arm)
     arms = start(model, data)
     coordinated = args.arm == 'coord'
     initial_side = 'left' if coordinated else args.arm
     arm = arms[initial_side]
 
-    place_vial(model, data, to_arm(initial_side, MAX_FORWARD_X, 0.))
+    initial_xy = (BASE_SEPARATION / 2, 0.0) if args.grasp else to_arm(
+        initial_side, MAX_FORWARD_X, 0.0)
+    place_vial(model, data, initial_xy)
 
     if coordinated:
         tracker = CoordinatedTracker(model, data, arms)
         if args.headless:
-            for xy in ((.45, .10), (BASE_SEPARATION / 2, 0.),
-                       (BASE_SEPARATION - .45, -.10), (.40, .10)):
+            for xy in ((0.45, 0.10), (BASE_SEPARATION / 2, 0.0),
+                       (BASE_SEPARATION - 0.45, -0.10), (0.40, 0.10)):
                 place_vial(model, data, xy)
-                deadline = data.time + 18.
+                deadline = data.time + 18.0
                 while data.time < deadline:
                     tracker.update(xy)
                     for _ in range(8):
@@ -624,13 +837,13 @@ def main():
 
     if args.headless:
         tracker = HoverTracker(model, data, arm)
-        for local_xy in ((.45, 0.), (.40, .20), (.4505, 0.), (.45, 0.)):
+        for local_xy in ((0.45, 0.0), (0.40, 0.20), (0.4505, 0.0), (0.45, 0.0)):
             x, y = to_arm(args.arm, *local_xy)
             place_vial(model, data, (x, y))
             tracker.update(np.asarray(local_xy))
             min_height = arm.tip_in_base(data)[2]
             if tracker.path is not None:
-                deadline = data.time + tracker.distances[-1] / MAX_VEL + 3.
+                deadline = data.time + tracker.distances[-1] / MAX_VEL + 3.0
                 while data.time < deadline:
                     tracker.step()
                     min_height = min(min_height, arm.tip_in_base(data)[2])
@@ -642,10 +855,17 @@ def main():
         from mujoco import viewer
         window_context = viewer.launch_passive(model, data)
     else:
-        window_context = drag_viewer(model, data)
+        window_context = drag_viewer(model, data, args.grasp)
+
     with window_context as window:
-        if coordinated:
+        if args.grasp:
+            if not coordinated:
+                tracker = HoverTracker(model, data, arm)
+            follow_grasp(model, data, tracker, window)
+
+        elif coordinated:
             follow_position(model, data, tracker, window, READY_HOLD, np.asarray)
+
         else:
             follow_truck(model, data, arm, window, ready_hold=READY_HOLD)
 

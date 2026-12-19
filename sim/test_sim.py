@@ -218,3 +218,137 @@ def test_coord_retraces_executed_path_if_return_ik_fails(monkeypatch):
     assert tracker.active == 'right'
     np.testing.assert_allclose(arms['left'].measured(data), READY, atol=.02)
     np.testing.assert_allclose(arms['right'].tip_in_base(data), (.45, .10, TARGET_Z), atol=.01)
+
+
+def test_virtual_hand_only_confirms_after_being_moved_and_released():
+    from hand_target import StableHandTarget, VirtualHand
+
+    model, data = build('coord')
+    start(model, data)
+    hand = VirtualHand(model, data)
+    gate = StableHandTarget()
+    assert not hand.visible and hand.observation() is None
+    hand.show()
+    assert hand.visible and hand.observation() is None
+    hand.grab()
+    hand.move((0.30, 0.10))
+    assert hand.observation() is None
+    hand.release()
+    assert hand.observation() is None  # The release restarts confirmation.
+
+    for timestamp in np.linspace(0.0, 1.4, 15):
+        data.time = timestamp
+        assert gate.update(hand.observation()) is None
+    hand.grab()
+    hand.move((0.31, 0.10))
+    hand.release()
+    assert gate.update(hand.observation()) is None
+
+    for timestamp in np.linspace(2.0, 3.4, 15):
+        data.time = timestamp
+        assert gate.update(hand.observation()) is None
+    data.time = 3.5
+    xy = gate.update(hand.observation())
+    np.testing.assert_allclose(xy, (0.31, 0.10))
+    hand.confirm(xy)
+    assert not hand.visible and hand.observation() is None
+    np.testing.assert_allclose(hand.marker, xy)
+    hand.clear()
+    assert hand.marker is None
+
+
+def test_grasp_mode_picks_holds_transports_and_places_both_arms(monkeypatch):
+    from aloha_sim import follow_grasp, place_vial
+
+    model, data = build(tracking_side='coord')
+    arms = start(model, data)
+    tracker = CoordinatedTracker(model, data, arms)
+    vial = model.body('vial').id
+    pickups = ((0.33, 0.0), (BASE_SEPARATION - 0.33, 0.0))
+    drops = ((0.38, 0.12), (BASE_SEPARATION - 0.38, -0.12))
+    completed = []
+
+    from hand_target import VirtualHand
+    hand = VirtualHand(model, data)
+    place_vial(model, data, (BASE_SEPARATION / 2, 0.0))
+
+    class ScriptedViewer:
+        frames = 0
+        requested = 0
+        last_unlock = 0
+        holding = False
+        hand_started = None
+        hand_stage = 0
+        lifted_height = None
+
+        def is_running(self):
+            return self.frames < 9000 and not (
+                len(completed) == 2 and self.frames - self.last_unlock > 50)
+
+        def sync(self):
+            self.frames += 1
+            if self.holding:
+                assert data.xpos[vial, 2] >= self.lifted_height - 0.006
+
+        def take_grasp_request(self):
+            if self.requested >= len(pickups) or self.requested != len(completed):
+                return False
+            if self.frames - self.last_unlock < 15:
+                return False
+            place_vial(model, data, pickups[self.requested])
+            self.requested += 1
+            return True
+
+        def set_status(self, message):
+            if message.startswith('Holding vial'):
+                self.holding = True
+                self.lifted_height = data.xpos[vial, 2]
+                self.hold_started = data.time
+            elif message == 'Transporting at constant height':
+                assert data.time - self.hold_started >= 3.0
+                assert not hand.visible
+                np.testing.assert_allclose(hand.marker, drops[len(completed)])
+            elif message == 'Lowering vertically':
+                self.holding = False
+            assert 'Cycle stopped' not in message
+
+        def show_hand(self):
+            assert self.holding and not hand.visible
+            assert data.xpos[vial, 2] > 0.06
+            hand.show()
+            self.hand_started = data.time
+            self.hand_stage = 0
+
+        def hand_observation(self):
+            elapsed = data.time - self.hand_started
+            if elapsed >= 1.0 and self.hand_stage == 0:
+                # Place the hand in the wrong arm's workspace first.
+                hand.grab()
+                hand.move(drops[1 - len(completed)])
+                hand.release()
+                self.hand_stage = 1
+            if elapsed >= 1.5 and self.hand_stage == 1:
+                hand.grab()
+                hand.move(drops[len(completed)])
+                hand.release()
+                self.hand_stage = 2
+            return hand.observation()
+
+        def confirm_hand_target(self, xy):
+            hand.confirm(xy)
+
+        def clear_hand(self):
+            hand.clear()
+
+        def unlock_grasp(self):
+            assert not hand.visible and hand.marker is None
+            np.testing.assert_allclose(data.xpos[vial, :2], drops[len(completed)], atol=0.015)
+            for arm in arms.values():
+                np.testing.assert_allclose(arm.measured(data), READY, atol=0.02)
+            completed.append(data.xpos[vial].copy())
+            self.last_unlock = self.frames
+
+    monkeypatch.setattr('aloha_sim.time.sleep', lambda _: None)
+    follow_grasp(model, data, tracker, ScriptedViewer())
+    assert len(completed) == 2
+    assert abs(data.xpos[vial, 2] - 0.0216) < 0.003
